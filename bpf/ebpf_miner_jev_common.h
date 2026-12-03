@@ -37,7 +37,7 @@
 #define MAX_CIRCUITS       4
 #define NN_INPUT_SIZE      64
 #define NN_HIDDEN_SIZE     64
-#define NN_OUTPUT_SIZE     4
+#define NN_OUTPUT_SIZE     5
 
 struct gpu_state {
     __s32 temp_c;
@@ -46,6 +46,7 @@ struct gpu_state {
     __s32 core_offset_mhz;
     __s32 mem_offset_mhz;
     __s32 utilization_pct;
+    __s32 fan_speed_pct;          // current fan speed percent
     __u64 last_update_ns;
     __u8  emergency;
     __u8  pad[3];
@@ -61,8 +62,8 @@ struct circuit_budget {
 struct weight_pack {
     __s8 w1[NN_INPUT_SIZE * NN_HIDDEN_SIZE + NN_HIDDEN_SIZE * 32];  // 64*64 + 64*32 = 6144 (input + recurrent)
     __s8 b1[NN_HIDDEN_SIZE];                                         // 64
-    __s8 w2[NN_HIDDEN_SIZE * NN_OUTPUT_SIZE];                        // 64*4 = 256
-    __s8 b2[NN_OUTPUT_SIZE];                                         // 4
+    __s8 w2[NN_HIDDEN_SIZE * NN_OUTPUT_SIZE];                        // 64*5 = 320
+    __s8 b2[NN_OUTPUT_SIZE];                                         // 5
     __u32 generation;
     __u32 pad;
 };
@@ -76,10 +77,12 @@ struct event {
     __s32 power_limit_w;
     __s32 core_offset_mhz;
     __s32 mem_offset_mhz;
+    __s32 fan_speed_pct;
     __s32 circuit_scale_q71;
     __s32 nn_power_delta_w;
     __s32 nn_core_delta_mhz;
     __s32 nn_mem_delta_mhz;
+    __s32 nn_fan_delta_pct;
     __u8  emergency;
     __u8  circuit_limited;
     __u8  pad[2];

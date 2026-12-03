@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0
-// warden.c - Userspace loader and actuator for eBPF miner governor
+// warden.c - Userspace actuator for eBPF miner governor
+//
+// Full PBO control: power limit + core clock + memory clock + fan speed
 //
 // Responsibilities:
-//   1. Load eBPF program into kernel
-//   2. Read NVML telemetry and post to eBPF map
-//   3. Read circuit_scale from eBPF map
-//   4. Apply NVML power/clock changes (eBPF can block, not set)
-//   5. Manage weight hot-swap (double-buffered)
-//   6. Read ringbuf telemetry for HUD
+//   1. Read NVML telemetry and post to eBPF map
+//   2. Read circuit_scale from eBPF map
+//   3. Apply NVML power/clock/fan changes scaled by circuit_scale
+//   4. Manage weight hot-swap (double-buffered)
+//   5. Read ringbuf telemetry for HUD
 //
-// Usage: ./warden [--gpu-label <name>] [--circuit-map-file <file>] [--dry-run]
+// Usage: ./warden [--dry-run]
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,12 +66,14 @@ static int gpu_state_map_fd;
 static int circuit_map_fd;
 static int weights_map_fd;
 static int gpu_circuit_map_fd;
-static int events_map_fd;
 static int active_gen_map_fd;
 
 /* Circuit budgets (shared across hosts via broker in future) */
 static __s32 circuit_budget_w[MAX_CIRCUITS] = {10000, 10000, 10000, 10000}; // W*10
 static int num_circuits = 1;
+
+/* Per-GPU max power cap (W*10). Override per-GPU via env MAX_POWER_W_<index>. */
+static __s32 max_power_w[MAX_GPUS];
 
 /*--------------------------------------------------------------
 // NVML helpers
@@ -104,23 +107,23 @@ static int nvml_read_gpu(int index, struct gpu_state *gs) {
 
     unsigned int temp;
     ret = nvmlDeviceGetTemperature(dev, NVML_TEMPERATURE_GPU, &temp);
-    if (ret != NVML_SUCCESS) gs->temp_c = 0;
-    else gs->temp_c = (__s32)temp; // raw °C
+    gs->temp_c = (ret == NVML_SUCCESS) ? (__s32)temp : 0;
 
     unsigned int power_mw;
     ret = nvmlDeviceGetPowerUsage(dev, &power_mw);
-    if (ret != NVML_SUCCESS) gs->power_draw_w = 0;
-    else gs->power_draw_w = (__s32)(power_mw / 100); // mW -> W*10
+    gs->power_draw_w = (ret == NVML_SUCCESS) ? (__s32)(power_mw / 100) : 0;
 
     unsigned int limit_mw;
     ret = nvmlDeviceGetPowerManagementLimit(dev, &limit_mw);
-    if (ret != NVML_SUCCESS) gs->power_limit_w = 1200;
-    else gs->power_limit_w = (__s32)(limit_mw / 100);
+    gs->power_limit_w = (ret == NVML_SUCCESS) ? (__s32)(limit_mw / 100) : 1200;
 
     nvmlUtilization_t util;
     ret = nvmlDeviceGetUtilizationRates(dev, &util);
-    if (ret != NVML_SUCCESS) gs->utilization_pct = 0;
-    else gs->utilization_pct = (__s32)(util.gpu * 10);
+    gs->utilization_pct = (ret == NVML_SUCCESS) ? (__s32)(util.gpu * 10) : 0;
+
+    unsigned int fan_speed;
+    ret = nvmlDeviceGetFanSpeed(dev, &fan_speed);
+    gs->fan_speed_pct = (ret == NVML_SUCCESS) ? (__s32)fan_speed : 0;
 
     gs->last_update_ns = (unsigned long)time(NULL) * NS_PER_S;
     gs->emergency = (gs->temp_c >= PANIC_TEMP_C) ? 1 : 0;
@@ -130,9 +133,25 @@ static int nvml_read_gpu(int index, struct gpu_state *gs) {
 
 static int nvml_set_power_limit(int index, __s32 power_w) {
     nvmlDevice_t dev = devices[index];
-    // power_w is W*10, convert to mW
     unsigned int limit_mw = (unsigned int)(power_w * 100);
     return nvmlDeviceSetPowerManagementLimit(dev, limit_mw);
+}
+
+static int nvml_set_gpc_clk_vf_offset(int index, __s32 offset_mhz) {
+    /* offset_mhz is MHz*10, convert to MHz */
+    int offset = offset_mhz / 10;
+    return nvmlDeviceSetGpcClkVfOffset(devices[index], offset);
+}
+
+static int nvml_set_mem_clk_vf_offset(int index, __s32 offset_mhz) {
+    /* offset_mhz is MHz*10, convert to MHz. On 3090, NVML takes 2x MHz. */
+    int offset = offset_mhz / 10;
+    return nvmlDeviceSetMemClkVfOffset(devices[index], offset);
+}
+
+static int nvml_set_fan_speed(int index, __s32 fan_pct) {
+    unsigned int speed = (unsigned int)clamp_s32(fan_pct, 0, 100);
+    return nvmlDeviceSetFanSpeed_v2(devices[index], 0, speed);
 }
 
 /*--------------------------------------------------------------
@@ -163,7 +182,7 @@ static int post_circuit_draw(__u32 circuit_id, __s32 total_draw_w) {
 }
 
 /*--------------------------------------------------------------
-// INT8 NN inference (userspace fallback if eBPF unavailable)
+// INT8 NN inference (userspace, matches eBPF math exactly)
 //--------------------------------------------------------------*/
 
 static void nn_forward_userspace(
@@ -172,6 +191,7 @@ static void nn_forward_userspace(
     const __s8 *x_in, const __s8 *h_prev,
     __s8 *h_next, __s8 *y_out
 ) {
+    /* Layer 1: 96 inputs -> 64 hidden (ReLU) */
     for (__s32 i = 0; i < NN_HIDDEN_SIZE; i++) {
         __s32 acc = b1[i];
         for (__s32 k = 0; k < NN_INPUT_SIZE; k++)
@@ -181,6 +201,7 @@ static void nn_forward_userspace(
         if (acc < 0) acc = 0;
         h_next[i] = (__s8)acc;
     }
+    /* Layer 2: 64 hidden -> 5 outputs (linear, clamped) */
     for (__s32 j = 0; j < NN_OUTPUT_SIZE; j++) {
         __s32 acc = b2[j];
         for (__s32 i = 0; i < NN_HIDDEN_SIZE; i++)
@@ -225,7 +246,6 @@ static int run_control_cycle(void) {
     }
 
     /* Step 4: Staggered - apply to ONE GPU per cycle */
-    /* Pick GPU with highest urgency (temp error + circuit pressure) */
     int best_gpu = -1;
     __s32 best_urgency = -99999;
 
@@ -251,13 +271,13 @@ static int run_control_cycle(void) {
 
     /* Step 5: Compute NN input features */
     __s8 x_in[NN_INPUT_SIZE] = {0};
-    x_in[0] = (__s8)(gs->temp_c / 10);          // temp_c
-    x_in[1] = (__s8)(gs->power_draw_w / 10);   // power_draw_w
-    x_in[2] = (__s8)(gs->power_limit_w / 10);  // power_limit_w
-    x_in[3] = (__s8)(gs->core_offset_mhz / 10);// core_offset
-    x_in[4] = (__s8)(gs->mem_offset_mhz / 10); // mem_offset
+    x_in[0] = (__s8)(gs->temp_c / 10);          // temp_c / 10
+    x_in[1] = (__s8)(gs->power_draw_w / 10);   // power_draw_w / 10
+    x_in[2] = (__s8)(gs->power_limit_w / 10);  // power_limit_w / 10
+    x_in[3] = (__s8)(gs->core_offset_mhz / 10);// core_offset / 10
+    x_in[4] = (__s8)(gs->mem_offset_mhz / 10); // mem_offset / 10
     x_in[5] = (__s8)gs->utilization_pct;       // utilization
-    x_in[6] = (__s8)(scale / 10);              // circuit_scale
+    x_in[6] = (__s8)(scale / 10);              // circuit_scale / 10
     x_in[7] = gs->emergency ? 127 : 0;         // emergency flag
 
     /* Copy recurrent state */
@@ -274,7 +294,7 @@ static int run_control_cycle(void) {
 
     __s8 *w1 = NULL, *b1 = NULL, *w2 = NULL, *b2 = NULL;
     if (gen_ptr) {
-        __s32 wp_value_buf[6476 / 4];
+        __s32 wp_value_buf[6541 / 4];
         if (bpf_map_lookup_elem(weights_map_fd, &active_gen, wp_value_buf) == 0) {
             struct weight_pack *wp = (struct weight_pack *)wp_value_buf;
             w1 = wp->w1;
@@ -289,30 +309,80 @@ static int run_control_cycle(void) {
         nn_forward_userspace(w1, b1, w2, b2, x_in, h_prev, h_next, y_out);
         memcpy(h_prev, h_next, NN_HIDDEN_SIZE);
 
-        /* Apply outputs */
-        __s32 power_delta = y_out[0]; // Q7.1 W
-        __s32 core_delta = y_out[1];  // Q7.1 MHz
-        __s32 mem_delta = y_out[2];   // Q7.1 MHz
+        /* Apply outputs with circuit scale */
+        /* Output [0]: power_delta_w (Q7.1 W) */
+        __s32 power_delta_q71 = y_out[0];
+        __s32 effective_power_q71 = q71_mul(power_delta_q71, scale);
+        __s32 effective_power_w10 = (effective_power_q71 * 10) >> 7;
+        __s32 new_power = clamp_s32(gs->power_limit_w + effective_power_w10,
+                                    POWER_MIN_W * 10, max_power_w[best_gpu]);
 
-        /* Apply circuit scale to power delta */
-        __s32 effective_boost_q71 = q71_mul(power_delta, scale);
-        /* Convert Q7.1 watts to W*10: (Q7.1_value * 10) >> 7 */
-        __s32 effective_boost_w10 = (effective_boost_q71 * 10) >> 7;
+        /* Output [1]: core_clock_delta_mhz (Q7.1 MHz) */
+        __s32 core_delta_q71 = y_out[1];
+        __s32 effective_core_q71 = q71_mul(core_delta_q71, scale);
+        __s32 effective_core_mhz10 = effective_core_q71; /* Q7.1 MHz -> MHz*10 via >>7 */
+        effective_core_mhz10 = (effective_core_q71 * 10) >> 7;
+        __s32 new_core = clamp_s32(gs->core_offset_mhz + effective_core_mhz10,
+                                   CORE_OFFSET_MIN * 10, CORE_OFFSET_MAX * 10);
 
-        /* Compute new values */
-        __s32 new_power = clamp_s32(gs->power_limit_w + effective_boost_w10, POWER_MIN_W * 10, POWER_MAX_W * 10);
-        __s32 new_core = clamp_s32(gs->core_offset_mhz + (core_delta / 10), CORE_OFFSET_MIN * 10, CORE_OFFSET_MAX * 10);
-        __s32 new_mem = clamp_s32(gs->mem_offset_mhz + (mem_delta / 10), MEM_OFFSET_MIN * 10, MEM_OFFSET_MAX * 10);
+        /* Output [2]: mem_clock_delta_mhz (Q7.1 MHz) */
+        __s32 mem_delta_q71 = y_out[2];
+        __s32 effective_mem_q71 = q71_mul(mem_delta_q71, scale);
+        __s32 effective_mem_mhz10 = (effective_mem_q71 * 10) >> 7;
+        __s32 new_mem = clamp_s32(gs->mem_offset_mhz + effective_mem_mhz10,
+                                  MEM_OFFSET_MIN * 10, MEM_OFFSET_MAX * 10);
 
-        /* Apply if meaningful change (0.1W threshold) */
+        /* Output [3]: fan_speed_delta_pct (Q7.1 %) */
+        __s32 fan_delta_q71 = y_out[3];
+        __s32 effective_fan_q71 = q71_mul(fan_delta_q71, scale);
+        __s32 effective_fan_pct10 = (effective_fan_q71 * 10) >> 7;
+        __s32 new_fan = clamp_s32(gs->fan_speed_pct + effective_fan_pct10, 0, 1000);
+
+        /* Apply if meaningful change */
         __s32 power_diff = new_power - gs->power_limit_w;
-        if (abs_s32(power_diff) >= 1) {
-            if (!dry_run) {
+        __s32 core_diff = new_core - gs->core_offset_mhz;
+        __s32 mem_diff = new_mem - gs->mem_offset_mhz;
+        __s32 fan_diff = new_fan - gs->fan_speed_pct;
+
+        int applied = 0;
+
+        if (abs_s32(power_diff) >= 1) { // 0.1W threshold
+            if (!dry_run)
                 nvml_set_power_limit(best_gpu, new_power);
-            }
             printf("GPU %d [circuit %u]: power %dW->%dW (scale %d/128, temp %dC)\n",
                    best_gpu, circuit_id, gs->power_limit_w / 10, new_power / 10,
                    scale, gs->temp_c / 10);
+            applied = 1;
+        }
+        if (abs_s32(core_diff) >= 5) { // 0.5MHz threshold
+            if (!dry_run)
+                nvml_set_gpc_clk_vf_offset(best_gpu, new_core);
+            printf("GPU %d [circuit %u]: core_offset %dMHz->%dMHz\n",
+                   best_gpu, circuit_id, gs->core_offset_mhz / 10, new_core / 10);
+            applied = 1;
+        }
+        if (abs_s32(mem_diff) >= 5) { // 0.5MHz threshold
+            if (!dry_run)
+                nvml_set_mem_clk_vf_offset(best_gpu, new_mem);
+            printf("GPU %d [circuit %u]: mem_offset %dMHz->%dMHz\n",
+                   best_gpu, circuit_id, gs->mem_offset_mhz / 10, new_mem / 10);
+            applied = 1;
+        }
+        if (abs_s32(fan_diff) >= 10) { // 1% threshold
+            if (!dry_run)
+                nvml_set_fan_speed(best_gpu, new_fan);
+            printf("GPU %d [circuit %u]: fan %d%%->%d%%\n",
+                   best_gpu, circuit_id, gs->fan_speed_pct / 10, new_fan / 10);
+            applied = 1;
+        }
+
+        if (!applied && gs->temp_c >= PANIC_TEMP_C) {
+            /* Emergency: slam power to minimum regardless of threshold */
+            __s32 panic_power = POWER_MIN_W * 10;
+            if (!dry_run)
+                nvml_set_power_limit(best_gpu, panic_power);
+            printf("GPU %d [circuit %u]: PANIC temp %dC -> power %dW\n",
+                   best_gpu, circuit_id, gs->temp_c / 10, panic_power / 10);
         }
     }
 
@@ -320,18 +390,14 @@ static int run_control_cycle(void) {
 }
 
 int main(int argc, char **argv) {
-    const char *circuit_map_file = NULL;
     int opt;
 
-    while ((opt = getopt(argc, argv, "t:c:f:d")) != -1) {
-        switch (opt) {
-        case 't': /* target temp (not used yet) */ break;
-        case 'c': /* circuit budget */ break;
-        case 'f': circuit_map_file = optarg; break;
-        case 'd': dry_run = 1; break;
-        default: fprintf(stderr, "Usage: %s [-d] [-f circuit_map.json]\n", argv[0]); return 1;
-        }
+    while ((opt = getopt(argc, argv, "d")) != -1) {
+        if (opt == 'd') dry_run = 1;
     }
+
+    signal(SIGINT, sig_handler);
+    signal(SIGTERM, sig_handler);
 
     /* Open pinned eBPF maps */
     gpu_state_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev_gpu_state_map");
@@ -346,21 +412,28 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    signal(SIGINT, sig_handler);
-    signal(SIGTERM, sig_handler);
-
     if (nvml_init() != 0) return 1;
 
-    /* Load eBPF program (placeholder - actual loading via libbpf) */
+    /* Initialize per-GPU max power caps */
+    for (int i = 0; i < MAX_GPUS; i++)
+        max_power_w[i] = POWER_MAX_W * 10;
+    for (int i = 0; i < device_count; i++) {
+        char env[64];
+        snprintf(env, sizeof(env), "MAX_POWER_W_%d", i);
+        const char *envval = getenv(env);
+        if (envval)
+            max_power_w[i] = (__s32)(atof(envval) * 10);
+    }
+
     printf("eBPF warden started (dry_run=%d)\n", dry_run);
     printf("  GPUs: %d\n", device_count);
     for (int i = 0; i < device_count; i++) {
         char name[64];
         nvmlDeviceGetName(devices[i], name, sizeof(name));
-        gpu_to_circuit[i] = i % num_circuits; // Default: round-robin circuits
+        gpu_to_circuit[i] = i; // Each GPU on its own circuit
         printf("  GPU %d: %s -> circuit %d\n", i, name, gpu_to_circuit[i]);
-        num_circuits = (gpu_to_circuit[i] + 1 > num_circuits) ? gpu_to_circuit[i] + 1 : num_circuits;
     }
+    num_circuits = device_count;
 
     /* Main control loop */
     struct timespec next = {0, 0};
@@ -369,8 +442,7 @@ int main(int argc, char **argv) {
     while (running) {
         run_control_cycle();
 
-        /* Sleep for remainder of 250ms cycle */
-        next.tv_nsec += 250 * 1000000LL;
+        next.tv_nsec += 250 * 1000000LL; // 250ms cycle
         if (next.tv_nsec >= NS_PER_S) {
             next.tv_sec++;
             next.tv_nsec -= NS_PER_S;

@@ -3,7 +3,7 @@
   "nn": {
     "input": 64,
     "hidden": 64,
-    "output": 4
+    "output": 5
   },
   "modes": {
     "0": "efficiency",
