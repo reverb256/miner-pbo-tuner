@@ -34,6 +34,25 @@ static void sig_handler(int sig) {
     running = 0;
 }
 
+/* Fixed-point INT8 helpers (Q7.1: raw / 128.0) -- duplicated from eBPF */
+static __s32 q71_mul(__s32 a, __s32 b) {
+    __s64 prod = (__s64)a * (__s64)b;
+    prod >>= 7;
+    if (prod > 127) prod = 127;
+    if (prod < -128) prod = -128;
+    return (__s32)prod;
+}
+
+static __s32 clamp_s32(__s32 v, __s32 lo, __s32 hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static __s32 abs_s32(__s32 v) {
+    return v < 0 ? -v : v;
+}
+
 /* Global state */
 static nvmlDevice_t devices[MAX_GPUS];
 static int device_count = 0;
@@ -146,14 +165,6 @@ static int post_circuit_draw(__u32 circuit_id, __s32 total_draw_w) {
 /*--------------------------------------------------------------
 // INT8 NN inference (userspace fallback if eBPF unavailable)
 //--------------------------------------------------------------*/
-
-static __s32 q71_mul(__s32 a, __s32 b) {
-    __s64 prod = (__s64)a * (__s64)b;
-    prod >>= 7;
-    if (prod > Q71_MAX) prod = Q71_MAX;
-    if (prod < Q71_MIN) prod = Q71_MIN;
-    return (__s32)prod;
-}
 
 static void nn_forward_userspace(
     const __s8 *w1, const __s8 *b1,

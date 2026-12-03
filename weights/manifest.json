@@ -11,11 +11,11 @@
     "2": "max_hashrate_min_envelope"
   },
   "packs": {
-    "efficiency_gen0": "/home/j_kro/Work/miner-pbo-tuner/weights/efficiency_gen0.bin",
-    "efficiency_gen1": "/home/j_kro/Work/miner-pbo-tuner/weights/efficiency_gen1.bin",
-    "max_hashrate_gen0": "/home/j_kro/Work/miner-pbo-tuner/weights/max_hashrate_gen0.bin",
-    "max_hashrate_gen1": "/home/j_kro/Work/miner-pbo-tuner/weights/max_hashrate_gen1.bin",
-    "max_hashrate_min_envelope_gen0": "/home/j_kro/Work/miner-pbo-tuner/weights/max_hashrate_min_envelope_gen0.bin",
-    "max_hashrate_min_envelope_gen1": "/home/j_kro/Work/miner-pbo-tuner/weights/max_hashrate_min_envelope_gen1.bin"
+    "efficiency_gen0": "efficiency_gen0.bin",
+    "efficiency_gen1": "efficiency_gen1.bin",
+    "max_hashrate_gen0": "max_hashrate_gen0.bin",
+    "max_hashrate_gen1": "max_hashrate_gen1.bin",
+    "max_hashrate_min_envelope_gen0": "max_hashrate_min_envelope_gen0.bin",
+    "max_hashrate_min_envelope_gen1": "max_hashrate_min_envelope_gen1.bin"
   }
 }

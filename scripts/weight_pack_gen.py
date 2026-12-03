@@ -188,7 +188,7 @@ def main():
             blob = serialize_weight_pack(w1, b1, w2, b2, gen)
             fname = outdir / f'{name}_gen{gen}.bin'
             fname.write_bytes(blob)
-            manifest['packs'][f'{name}_gen{gen}'] = str(fname)
+            manifest['packs'][f'{name}_gen{gen}'] = f'{name}_gen{gen}.bin'
             print(f'wrote {fname} ({len(blob)} bytes)')
 
     manifest_path = outdir / 'manifest.json'
