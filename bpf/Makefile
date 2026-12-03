@@ -6,7 +6,7 @@ KBUILD_CFLAGS   += -I$(CURDIR)
 BPFTOOL         ?= bpftool
 CLANG           ?= clang
 LLC             ?= llc
-ARCH            ?= $(shell uname -m | sed 's/x86_64/x86/')
+ARCH            ?= bpf
 VMLINUX         ?= /sys/kernel/btf/vmlinux
 
 # libbpf headers
@@ -25,8 +25,9 @@ WARDEN_BIN      := warden
 # Python training
 PYTHON          ?= python3
 ML_DIR          := ../ml
+SCRIPTS_DIR     := ../scripts
 
-.PHONY: all clean load unload train
+.PHONY: all clean load unload train gen-weights test
 
 all: $(BPF_OBJ) $(WARDEN_BIN)
 
@@ -40,7 +41,7 @@ $(BPF_OBJ): $(BPF_SRC) $(BPF_COMMON)
 
 # Build userspace warden (links against libbpf and libnvidia-ml)
 $(WARDEN_BIN): $(WARDEN_SRC)
-	$(CC) -g -O2 -o $@ $(WARDEN_SRC) -lbpf -lnvidia-ml -lm -lpthread
+	$(CC) -g -O2 -I/opt/cuda/include -o $@ $(WARDEN_SRC) -lbpf -lnvidia-ml -lm -lpthread
 
 load: $(BPF_OBJ)
 	bpftool prog load $< /sys/fs/bpf/miner_jev \
@@ -50,8 +51,16 @@ unload:
 	bpftool prog unpinned /sys/fs/bpf/miner_jev.pinned 2>/dev/null || true
 	rm -f /sys/fs/bpf/miner_jev.pinned
 
-train:
-	$(PYTHON) $(ML_DIR)/train_and_eval.py
+train: gen-weights
+
+# Generate INT8 Q7.1 weight packs for all three tuning modes
+gen-weights:
+	$(PYTHON) $(SCRIPTS_DIR)/weight_pack_gen.py $(CURDIR)/../weights
+
+# Run NN math unit tests
+test:
+	$(PYTHON) $(SCRIPTS_DIR)/test_nn_math.py
+	$(PYTHON) $(SCRIPTS_DIR)/test_with_real_weights.py
 
 clean:
 	rm -f $(BPF_OBJ) $(WARDEN_BIN)
@@ -59,8 +68,10 @@ clean:
 # Help
 help:
 	@echo "Targets:"
-	@echo "  all     - Build eBPF object + warden binary"
-	@echo "  load    - Load eBPF program into kernel"
-	@echo "  unload  - Unload eBPF program"
-	@echo "  train   - Train INT8 NN weight pack"
-	@echo "  clean   - Remove build artifacts"
+	@echo "  all        - Build eBPF object + warden binary"
+	@echo "  load       - Load eBPF program into kernel"
+	@echo "  unload     - Unload eBPF program"
+	@echo "  train      - Generate INT8 NN weight packs (alias for gen-weights)"
+	@echo "  gen-weights - Generate weight packs for all three tuning modes"
+	@echo "  test       - Run NN math unit tests"
+	@echo "  clean      - Remove build artifacts"

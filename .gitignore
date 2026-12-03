@@ -4,6 +4,7 @@
 *.bin
 loader
 test_load
+warden
 
 # eBPF pinned maps (runtime state, not source)
 /sys/fs/bpf/
