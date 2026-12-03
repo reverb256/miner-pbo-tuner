@@ -3,10 +3,9 @@
 eBPF-based GPU miner governor with circuit-aware power budgeting.
 
 Runs an **INT8 recurrent neural network inside Linux eBPF** — inspired by
-[alesha-pro/llm.asm `05-ebpf-jev`](https://github.com/alesha-pro/llm.asm/tree/main/05-ebpf-jev)
-— to control GPU power limits and clock offsets at kernel speed, with
-sub-microsecond control latency and zero userspace round-trips for steady-state
-operation.
+[alesha-pro/llm.asm `05-ebpf-jev`](https://github.com/alesha-pro/llm.asm/tree/main/05-ebpf-jev),
+which demonstrated running a 21 KB INT8 RNN in-kernel via eBPF LSM hooks
+with µs latency and double-buffered weight hot-swap.
 
 ## The Problem
 

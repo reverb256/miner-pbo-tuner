@@ -4,6 +4,16 @@ This is the **frozen contract** between the userspace warden, the Python
 training pipeline, and the in-kernel eBPF program. Changing this file
 requires updating all three components together.
 
+## Inspiration
+
+The eBPF INT8 recurrent neural network architecture — kernel-speed
+inference, Q7.1 fixed-point math, double-buffered weight hot-swap, and
+ringbuf telemetry — is adapted from
+[alesha-pro/llm.asm `05-ebpf-jev`](https://github.com/alesha-pro/llm.asm/tree/main/05-ebpf-jev),
+which demonstrated running a 21 KB INT8 RNN inside Linux eBPF LSM hooks
+at µs latency. This project applies the same pattern to GPU miner
+circuit-aware power budgeting.
+
 ## Weight Pack Binary Layout
 
 The weight pack is a flat binary file loaded into the eBPF
