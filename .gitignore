@@ -1,0 +1,28 @@
+# Build artifacts
+/target/
+*.o
+*.bin
+loader
+test_load
+
+# eBPF pinned maps (runtime state, not source)
+/sys/fs/bpf/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
+.python-version
+
+# Rust
+Cargo.lock
