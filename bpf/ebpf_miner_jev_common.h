@@ -13,6 +13,11 @@
 #define Q71_MIN      -128
 #define Q71_MAX       127
 
+// Tuning modes for weight pack generation
+#define MODE_EFFICIENCY                 0   // maximize TH/W (minimize power for given hashrate)
+#define MODE_MAX_HASHRATE               1   // maximize TH/s regardless of power
+#define MODE_MAX_HASHRATE_MIN_ENVELOPE  2   // best TH/W within a power budget envelope
+
 #define CIRCUIT_SCALE_ONE  128
 #define CIRCUIT_SCALE_MIN   13
 

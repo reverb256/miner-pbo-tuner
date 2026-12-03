@@ -40,22 +40,26 @@ def make_weight_pack():
     # --- Layer 1: feature detection ---
 
     # Neurons 0-31: cool detectors
-    # Fire when temp is low (input[0] small)
-    # weight = -127 on input[0], bias = 8
-    #   temp=40C (input=4):  -127*4>>7 = -4, acc = 8-4 = 4 → ReLU → 4
-    #   temp=90C (input=9):  -127*9>>7 = -9, acc = 8-9 = -1 → ReLU → 0
+    # Fire when temp < target (70°C)
+    # weight = -64 on input[0], bias = 4
+    #   temp=60C (input=6):  -64*6>>7 = -2, acc = 4-2 = 2 → ReLU → 2
+    #   temp=70C (input=7):  -64*7>>7 = -3, acc = 4-3 = 1 → ReLU → 1
+    #   temp=80C (input=8):  -64*8>>7 = -4, acc = 4-4 = 0 → ReLU → 0
     for h in range(32):
-        w1[h, 0] = -127
-        b1[h] = 8
+        w1[h, 0] = -64
+        b1[h] = 4
 
     # Neurons 32-63: hot detectors
-    # Fire when temp is high (input[0] large)
-    # weight = 127 on input[0], bias = -4
-    #   temp=40C (input=4):  127*4>>7 = 3, acc = 3-4 = -1 → ReLU → 0
-    #   temp=90C (input=9):  127*9>>7 = 8, acc = 8-4 = 4 → ReLU → 4
+    # Fire when temp > target (70°C) OR emergency flag set
+    # weight = 64 on input[0] (temp), weight = 127 on input[7] (emergency), bias = -2
+    #   temp=60C (input=6):   64*6>>7 = 2, acc = 2-2 = 0 → ReLU → 0
+    #   temp=70C (input=7):   64*7>>7 = 3, acc = 3-2 = 1 → ReLU → 1
+    #   temp=80C (input=8):   64*8>>7 = 4, acc = 4-2 = 2 → ReLU → 2
+    #   emergency (input[7]=127): 127*127>>7 = 126, acc = 126-2 = 124 → strong fire
     for h in range(32, 64):
-        w1[h, 0] = 127
-        b1[h] = -4
+        w1[h, 0] = 64
+        w1[h, 7] = 127  # emergency flag
+        b1[h] = -2
 
     # --- Layer 2: output computation ---
 
@@ -63,9 +67,9 @@ def make_weight_pack():
     # From cool detectors (0-31): weight=64 → boost when cool
     for h in range(32):
         w2[0, h] = 64
-    # From hot detectors (32-63): weight=-127 → throttle when hot
+    # From hot detectors (32-63): weight=-64 → throttle when hot (symmetric with cool)
     for h in range(32, 64):
-        w2[0, h] = -127
+        w2[0, h] = -64
     # Emergency override: already encoded in hot detectors (high temp → high activation)
     b2[0] = 0
 

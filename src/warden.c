@@ -51,7 +51,7 @@ static int active_gen_map_fd;
 
 /* Circuit budgets (shared across hosts via broker in future) */
 static __s32 circuit_budget_w[MAX_CIRCUITS] = {10000, 10000, 10000, 10000}; // W*10
-static int num_circuits = 0;
+static int num_circuits = 1;
 
 /*--------------------------------------------------------------
 // NVML helpers
@@ -86,7 +86,7 @@ static int nvml_read_gpu(int index, struct gpu_state *gs) {
     unsigned int temp;
     ret = nvmlDeviceGetTemperature(dev, NVML_TEMPERATURE_GPU, &temp);
     if (ret != NVML_SUCCESS) gs->temp_c = 0;
-    else gs->temp_c = (__s32)(temp * 10); // W*10
+    else gs->temp_c = (__s32)temp; // raw °C
 
     unsigned int power_mw;
     ret = nvmlDeviceGetPowerUsage(dev, &power_mw);
@@ -104,7 +104,7 @@ static int nvml_read_gpu(int index, struct gpu_state *gs) {
     else gs->utilization_pct = (__s32)(util.gpu * 10);
 
     gs->last_update_ns = (unsigned long)time(NULL) * NS_PER_S;
-    gs->emergency = (gs->temp_c >= PANIC_TEMP_C * 10) ? 1 : 0;
+    gs->emergency = (gs->temp_c >= PANIC_TEMP_C) ? 1 : 0;
 
     return 0;
 }
@@ -255,13 +255,17 @@ static int run_control_cycle(void) {
 
     /* Get active weight generation */
     __u32 gen_key = 0;
-    __u32 *gen_ptr = bpf_map_lookup_elem(active_gen_map_fd, &gen_key);
+    __s32 gen_value_buf[1];
+    __u32 *gen_ptr = NULL;
+    if (bpf_map_lookup_elem(active_gen_map_fd, &gen_key, gen_value_buf) == 0)
+        gen_ptr = (__u32 *)gen_value_buf;
+    if (gen_ptr) active_gen = *gen_ptr;
+
     __s8 *w1 = NULL, *b1 = NULL, *w2 = NULL, *b2 = NULL;
     if (gen_ptr) {
-        active_gen = *gen_ptr;
-        __s32 weight_map_fd = weights_map_fd;
-        struct weight_pack *wp = bpf_map_lookup_elem(weight_map_fd, &active_gen);
-        if (wp) {
+        __s32 wp_value_buf[6476 / 4];
+        if (bpf_map_lookup_elem(weights_map_fd, &active_gen, wp_value_buf) == 0) {
+            struct weight_pack *wp = (struct weight_pack *)wp_value_buf;
             w1 = wp->w1;
             b1 = wp->b1;
             w2 = wp->w2;
@@ -279,17 +283,19 @@ static int run_control_cycle(void) {
         __s32 core_delta = y_out[1];  // Q7.1 MHz
         __s32 mem_delta = y_out[2];   // Q7.1 MHz
 
-        /* Apply circuit scale */
-        __s32 effective_boost = q71_mul(power_delta, scale);
+        /* Apply circuit scale to power delta */
+        __s32 effective_boost_q71 = q71_mul(power_delta, scale);
+        /* Convert Q7.1 watts to W*10: (Q7.1_value * 10) >> 7 */
+        __s32 effective_boost_w10 = (effective_boost_q71 * 10) >> 7;
 
         /* Compute new values */
-        __s32 new_power = clamp_s32(gs->power_limit_w + effective_boost, POWER_MIN_W * 10, POWER_MAX_W * 10);
+        __s32 new_power = clamp_s32(gs->power_limit_w + effective_boost_w10, POWER_MIN_W * 10, POWER_MAX_W * 10);
         __s32 new_core = clamp_s32(gs->core_offset_mhz + (core_delta / 10), CORE_OFFSET_MIN * 10, CORE_OFFSET_MAX * 10);
         __s32 new_mem = clamp_s32(gs->mem_offset_mhz + (mem_delta / 10), MEM_OFFSET_MIN * 10, MEM_OFFSET_MAX * 10);
 
-        /* Apply if meaningful change */
+        /* Apply if meaningful change (0.1W threshold) */
         __s32 power_diff = new_power - gs->power_limit_w;
-        if (abs_s32(power_diff) >= 5) { // 0.5W threshold
+        if (abs_s32(power_diff) >= 1) {
             if (!dry_run) {
                 nvml_set_power_limit(best_gpu, new_power);
             }
@@ -314,6 +320,19 @@ int main(int argc, char **argv) {
         case 'd': dry_run = 1; break;
         default: fprintf(stderr, "Usage: %s [-d] [-f circuit_map.json]\n", argv[0]); return 1;
         }
+    }
+
+    /* Open pinned eBPF maps */
+    gpu_state_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev_gpu_state_map");
+    circuit_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev_circuit_map");
+    weights_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev_weights_map");
+    gpu_circuit_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev_gpu_circuit_map");
+    active_gen_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev_active_gen_map");
+
+    if (gpu_state_map_fd < 0 || circuit_map_fd < 0 || weights_map_fd < 0 ||
+        gpu_circuit_map_fd < 0 || active_gen_map_fd < 0) {
+        fprintf(stderr, "Failed to open one or more pinned eBPF maps\n");
+        return 1;
     }
 
     signal(SIGINT, sig_handler);
