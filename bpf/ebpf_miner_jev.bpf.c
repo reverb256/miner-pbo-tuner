@@ -108,22 +108,26 @@ static __always_inline void nn_forward(
     __s8 *y_out
 ) {
     // Layer 1: 96 inputs -> 64 hidden
+    // w1 is serialized as [hidden_row=64][input_col=96].
+    // Input connections: w1[i * 96 + k] for k in 0..63
+    // Recurrent connections: w1[i * 96 + 64 + k] for k in 0..31
     #pragma unroll
     for (__s32 i = 0; i < NN_HIDDEN_SIZE; i++) {
         __s32 acc = b1[i];
         #pragma unroll
         for (__s32 k = 0; k < NN_INPUT_SIZE; k++) {
-            acc += q71_mul(w1[i * NN_INPUT_SIZE + k], x_in[k]);
+            acc += q71_mul(w1[i * 96 + k], x_in[k]);
         }
         #pragma unroll
         for (__s32 k = 0; k < 32; k++) {
-            acc += q71_mul(w1[i * NN_INPUT_SIZE + NN_INPUT_SIZE + k], h_prev[k]);
+            acc += q71_mul(w1[i * 96 + NN_INPUT_SIZE + k], h_prev[k]);
         }
         if (acc < 0) acc = 0;
         h_next[i] = (__s8)acc;
     }
 
-    // Layer 2: 64 hidden -> 4 outputs
+    // Layer 2: 64 hidden -> 5 outputs (linear, clamped).
+    // w2 is serialized as [output_row=5][hidden_col=64].
     #pragma unroll
     for (__s32 j = 0; j < NN_OUTPUT_SIZE; j++) {
         __s32 acc = b2[j];

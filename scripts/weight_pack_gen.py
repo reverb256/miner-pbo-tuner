@@ -170,20 +170,20 @@ def make_weight_pack(mode, generation):
             w2[h][2] = clamp_int8(q71(0.05))   # slight mem boost
 
     elif mode == 1:  # MAX_HASHRATE: increase power + clocks for max TH/s
-        b2[0] = clamp_int8(q71(0.25))    # +0.25W base
+        b2[0] = clamp_int8(q71(0.50))    # +0.5W base (aggressive power seeking)
         for h in range(8):
-            w2[h][0] = clamp_int8(q71(0.10))   # hot -> still boost power
-            w2[h][1] = clamp_int8(q71(0.05))   # hot -> boost core clock
-            w2[h][2] = clamp_int8(q71(0.05))   # hot -> boost mem clock
+            w2[h][0] = clamp_int8(q71(0.15))   # hot -> still boost power (thermal back-off weaker)
+            w2[h][1] = clamp_int8(q71(0.08))   # hot -> boost core clock
+            w2[h][2] = clamp_int8(q71(0.08))   # hot -> boost mem clock
         for h in range(8, 16):
-            w2[h][0] = clamp_int8(q71(-0.05))  # high power -> slight back off
-            w2[h][3] = clamp_int8(q71(0.15))   # increase fan at high power
+            w2[h][0] = clamp_int8(q71(0.10))   # high power -> push even more toward cap
+            w2[h][3] = clamp_int8(q71(0.20))   # increase fan at high power
         for h in range(16, 24):
-            w2[h][0] = clamp_int8(q71(0.15))   # circuit constrained -> boost less
+            w2[h][0] = clamp_int8(q71(0.20))   # circuit constrained -> boost less
         for h in range(24, 32):
-            w2[h][0] = clamp_int8(q71(-0.05))  # underutilized -> boost more
-            w2[h][1] = clamp_int8(q71(0.10))   # underutilized -> boost core clock
-            w2[h][2] = clamp_int8(q71(0.10))   # underutilized -> boost mem clock
+            w2[h][0] = clamp_int8(q71(0.05))   # underutilized -> boost more
+            w2[h][1] = clamp_int8(q71(0.15))   # underutilized -> boost core clock
+            w2[h][2] = clamp_int8(q71(0.15))   # underutilized -> boost mem clock
 
     else:  # MODE_MAX_HASHRATE_MIN_ENVELOPE: slight reduction within budget
         b2[0] = clamp_int8(q71(-0.10))   # -0.1W base

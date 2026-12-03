@@ -20,20 +20,58 @@
 #include <errno.h>
 #include <time.h>
 #include <getopt.h>
-#include <nvml.h>
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
 
 #include "../bpf/ebpf_miner_jev_common.h"
 
-#define NS_PER_S 1000000000ULL
+/* Minimal NVML declarations (avoid including nvml.h which breaks bpf_obj_get) */
+typedef void* nvmlDevice_t;
+typedef int nvmlReturn_t;
+typedef int nvmlTemperatureSensors_t;
+typedef struct { unsigned int gpu; unsigned int memory; } nvmlUtilization_t;
 
-static volatile sig_atomic_t running = 1;
+#define NVML_SUCCESS 0
+#define NVML_TEMPERATURE_GPU 0
 
-static void sig_handler(int sig) {
-    (void)sig;
-    running = 0;
-}
+typedef nvmlReturn_t (*nvmlInit_t)(void);
+typedef nvmlReturn_t (*nvmlShutdown_t)(void);
+typedef nvmlReturn_t (*nvmlDeviceGetCount_t)(unsigned int *);
+typedef nvmlReturn_t (*nvmlDeviceGetHandleByIndex_t)(unsigned int, nvmlDevice_t *);
+typedef nvmlReturn_t (*nvmlDeviceGetName_t)(nvmlDevice_t, char *, unsigned int);
+typedef nvmlReturn_t (*nvmlDeviceGetTemperature_t)(nvmlDevice_t, nvmlTemperatureSensors_t, unsigned int *);
+typedef nvmlReturn_t (*nvmlDeviceGetPowerUsage_t)(nvmlDevice_t, unsigned int *);
+typedef nvmlReturn_t (*nvmlDeviceGetPowerManagementLimit_t)(nvmlDevice_t, unsigned int *);
+typedef nvmlReturn_t (*nvmlDeviceSetPowerManagementLimit_t)(nvmlDevice_t, unsigned int);
+typedef nvmlReturn_t (*nvmlDeviceSetGpcClkVfOffset_t)(nvmlDevice_t, int);
+typedef nvmlReturn_t (*nvmlDeviceSetMemClkVfOffset_t)(nvmlDevice_t, int);
+typedef nvmlReturn_t (*nvmlDeviceGetUtilizationRates_t)(nvmlDevice_t, nvmlUtilization_t *);
+typedef nvmlReturn_t (*nvmlDeviceGetFanSpeed_t)(nvmlDevice_t, unsigned int *);
+typedef nvmlReturn_t (*nvmlDeviceSetFanSpeed_v2_t)(nvmlDevice_t, unsigned int, unsigned int);
+typedef const char *(*nvmlErrorString_t)(nvmlReturn_t);
+
+/* Actual NVML function declarations (linked against -lnvidia-ml) */
+extern nvmlReturn_t nvmlInit(void);
+extern nvmlReturn_t nvmlShutdown(void);
+extern nvmlReturn_t nvmlDeviceGetCount(unsigned int *);
+extern nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int, nvmlDevice_t *);
+extern nvmlReturn_t nvmlDeviceGetName(nvmlDevice_t, char *, unsigned int);
+extern nvmlReturn_t nvmlDeviceGetTemperature(nvmlDevice_t, nvmlTemperatureSensors_t, unsigned int *);
+extern nvmlReturn_t nvmlDeviceGetPowerUsage(nvmlDevice_t, unsigned int *);
+extern nvmlReturn_t nvmlDeviceGetPowerManagementLimit(nvmlDevice_t, unsigned int *);
+extern nvmlReturn_t nvmlDeviceSetPowerManagementLimit(nvmlDevice_t, unsigned int);
+extern nvmlReturn_t nvmlDeviceSetGpcClkVfOffset(nvmlDevice_t, int);
+extern nvmlReturn_t nvmlDeviceSetMemClkVfOffset(nvmlDevice_t, int);
+extern nvmlReturn_t nvmlDeviceGetUtilizationRates(nvmlDevice_t, nvmlUtilization_t *);
+extern nvmlReturn_t nvmlDeviceGetFanSpeed(nvmlDevice_t, unsigned int *);
+extern nvmlReturn_t nvmlDeviceSetFanSpeed_v2(nvmlDevice_t, unsigned int, unsigned int);
+extern const char *nvmlErrorString(nvmlReturn_t);
+
+static nvmlDevice_t devices[MAX_GPUS];
+static int device_count = 0;
+static int gpu_to_circuit[MAX_GPUS];
+static __u32 active_gen = 0;
+static int dry_run = 0;
 
 /* Fixed-point INT8 helpers (Q7.1: raw / 128.0) -- duplicated from eBPF */
 static __s32 q71_mul(__s32 a, __s32 b) {
@@ -54,12 +92,14 @@ static __s32 abs_s32(__s32 v) {
     return v < 0 ? -v : v;
 }
 
-/* Global state */
-static nvmlDevice_t devices[MAX_GPUS];
-static int device_count = 0;
-static int gpu_to_circuit[MAX_GPUS];
-static __u32 active_gen = 0;
-static int dry_run = 0;
+#define NS_PER_S 1000000000ULL
+
+static volatile sig_atomic_t running = 1;
+
+static void sig_handler(int sig) {
+    (void)sig;
+    running = 0;
+}
 
 /* eBPF map fds */
 static int gpu_state_map_fd;
@@ -123,7 +163,7 @@ static int nvml_read_gpu(int index, struct gpu_state *gs) {
 
     unsigned int fan_speed;
     ret = nvmlDeviceGetFanSpeed(dev, &fan_speed);
-    gs->fan_speed_pct = (ret == NVML_SUCCESS) ? (__s32)fan_speed : 0;
+    gs->fan_speed_pct = (ret == NVML_SUCCESS) ? (__s32)(fan_speed * 10) : 0; // *10 for internal consistency
 
     gs->last_update_ns = (unsigned long)time(NULL) * NS_PER_S;
     gs->emergency = (gs->temp_c >= PANIC_TEMP_C) ? 1 : 0;
@@ -149,8 +189,9 @@ static int nvml_set_mem_clk_vf_offset(int index, __s32 offset_mhz) {
     return nvmlDeviceSetMemClkVfOffset(devices[index], offset);
 }
 
-static int nvml_set_fan_speed(int index, __s32 fan_pct) {
-    unsigned int speed = (unsigned int)clamp_s32(fan_pct, 0, 100);
+static int nvml_set_fan_speed(int index, __s32 fan_pct10) {
+    /* fan_pct10 is in 0.1% units (0-1000), convert to raw percent for NVML */
+    unsigned int speed = (unsigned int)clamp_s32(fan_pct10 / 10, 0, 100);
     return nvmlDeviceSetFanSpeed_v2(devices[index], 0, speed);
 }
 
@@ -191,17 +232,21 @@ static void nn_forward_userspace(
     const __s8 *x_in, const __s8 *h_prev,
     __s8 *h_next, __s8 *y_out
 ) {
-    /* Layer 1: 96 inputs -> 64 hidden (ReLU) */
+    /* Layer 1: 96 inputs -> 64 hidden (ReLU).
+     * w1 is serialized as [hidden_row=64][input_col=96].
+     * Input connections: w1[i * 96 + k] for k in 0..63
+     * Recurrent connections: w1[i * 96 + 64 + k] for k in 0..31 */
     for (__s32 i = 0; i < NN_HIDDEN_SIZE; i++) {
         __s32 acc = b1[i];
         for (__s32 k = 0; k < NN_INPUT_SIZE; k++)
-            acc += q71_mul(w1[i * NN_INPUT_SIZE + k], x_in[k]);
+            acc += q71_mul(w1[i * 96 + k], x_in[k]);
         for (__s32 k = 0; k < 32; k++)
-            acc += q71_mul(w1[i * NN_INPUT_SIZE + NN_INPUT_SIZE + k], h_prev[k]);
+            acc += q71_mul(w1[i * 96 + NN_INPUT_SIZE + k], h_prev[k]);
         if (acc < 0) acc = 0;
         h_next[i] = (__s8)acc;
     }
-    /* Layer 2: 64 hidden -> 5 outputs (linear, clamped) */
+    /* Layer 2: 64 hidden -> 5 outputs (linear, clamped).
+     * w2 is serialized as [output_row=5][hidden_col=64]. */
     for (__s32 j = 0; j < NN_OUTPUT_SIZE; j++) {
         __s32 acc = b2[j];
         for (__s32 i = 0; i < NN_HIDDEN_SIZE; i++)
@@ -400,11 +445,11 @@ int main(int argc, char **argv) {
     signal(SIGTERM, sig_handler);
 
     /* Open pinned eBPF maps */
-    gpu_state_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev_gpu_state_map");
-    circuit_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev_circuit_map");
-    weights_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev_weights_map");
-    gpu_circuit_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev_gpu_circuit_map");
-    active_gen_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev_active_gen_map");
+    gpu_state_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev/gpu_state_map");
+    circuit_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev/circuit_map");
+    weights_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev/weights_map");
+    gpu_circuit_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev/gpu_circuit_map");
+    active_gen_map_fd = bpf_obj_get("/sys/fs/bpf/miner_jev/active_gen_map");
 
     if (gpu_state_map_fd < 0 || circuit_map_fd < 0 || weights_map_fd < 0 ||
         gpu_circuit_map_fd < 0 || active_gen_map_fd < 0) {
